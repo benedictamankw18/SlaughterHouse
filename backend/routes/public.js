@@ -14,8 +14,8 @@ const { DEFAULT_LICENSE_RIGHTS, loadLicenseDefinitions, loadLicenseRights } = re
 const { ensureCertificateForLicense, certificateToken } = require('../services/license-certificates');
 const { checkReadiness } = require('../services/health');
 const { getDownloadItems } = require('../services/downloads');
-const { getUsdGhsRate } = require('../services/pricing');
-const { fetchSuggestedRates, getStoredSuggestedRates, persistSuggestedRates } = require('../services/fx');
+// USD/GHS storefront approval is determined by the FX approval ledger.
+const { getApprovedRate, fetchSuggestedRates, getStoredSuggestedRates, getStoredSuggestedUsdGhsRate, persistSuggestedRates } = require('../services/fx');
 
 const router = express.Router();
 const queryRows = (query, parameters = []) => new Promise((resolve, reject) => database.all(query, parameters, (error, rows) => error ? reject(error) : resolve(rows || [])));
@@ -59,9 +59,14 @@ router.get('/exchange-rate', async (request, response) => {
   response.setHeader('Cache-Control', 'no-store');
   try {
     let exchangeRate = null;
-    let usdToGhsRateSource = 'approved';
+    let usdToGhsRateSource = 'unavailable';
     try {
-      exchangeRate = await getUsdGhsRate(database);
+      const approvedUsd = await getApprovedRate(database, 'USD');
+      exchangeRate = {
+        rate: approvedUsd.midRate,
+        updatedAt: approvedUsd.updatedAt
+      };
+      usdToGhsRateSource = 'approved';
     } catch {
       // Approved GHS rate missing/stale — fall back to a display-only suggestion below.
       // Do NOT write settings or approve fx_rates here; charging still requires manual approval.
@@ -128,7 +133,7 @@ router.get('/exchange-rate', async (request, response) => {
           }
         }
       }
-      // Last-resort display fallback: use the stored approved value even if stale.
+      // Last-resort display fallback: use the legacy setting even if stale.
       // This is DISPLAY ONLY; checkout still enforces fresh manual approval via getUsdGhsRate().
       if (!exchangeRate?.rate) {
         try {
@@ -142,7 +147,7 @@ router.get('/exchange-rate', async (request, response) => {
           const staleRate = Number(stale?.setting_value);
           if (Number.isFinite(staleRate) && staleRate > 0 && staleRate < 1000000) {
             exchangeRate = { rate: staleRate, updatedAt: stale.updated_at ? new Date(stale.updated_at).toISOString() : null };
-            usdToGhsRateSource = 'stale_approved_display_fallback';
+            usdToGhsRateSource = 'stale_legacy_display_fallback';
           }
         } catch {
           // No display rate available.

@@ -15,6 +15,7 @@ const { DEFAULT_LICENSE_RIGHTS } = require('../services/license-rights');
 const storage = require('../services/storage');
 const { summarizeResult, toPostgresQuery, withReturningId } = require('../services/postgres');
 const { encryptSecret, generateTotpSecret } = require('../services/admin-mfa');
+const { clearSuggestionCache } = require('../services/fx');
 
 // The FX suggestion routes call the public rate service. Keep integration tests
 // deterministic and offline-safe by answering only that URL; every other fetch
@@ -1300,6 +1301,36 @@ test('FX approval stays behind the dedicated endpoint and suggestions never appr
     assert.equal(usdSuggestion.approved_at, null);
     assert.equal(Number(usdSuggestion.suggested_ghs_per_unit), 12);
 
+    // Public storefront display uses fresh suggestions without approving them.
+    clearSuggestionCache();
+    const freshDisplayResponse = await send('GET', '/api/exchange-rate', undefined, {});
+    assert.equal(freshDisplayResponse.status, 200);
+    const freshDisplay = await freshDisplayResponse.json();
+    assert.equal(freshDisplay.usdToGhsRate, 12);
+    assert.equal(freshDisplay.usdToGhsRateSource, 'suggested');
+    assert.equal(freshDisplay.usdToGhsRateApproved, false);
+    assert.equal((await fxRow('USD')).approved_at, null);
+
+    // A provider outage falls back to the stored suggestion, still unapproved.
+    const originalFetch = globalThis.fetch;
+    try {
+      clearSuggestionCache();
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input?.url;
+        if (url === SUGGESTION_SERVICE_URL) throw new Error('Simulated provider outage');
+        return realFetch(input, init);
+      };
+      const storedDisplayResponse = await send('GET', '/api/exchange-rate', undefined, {});
+      assert.equal(storedDisplayResponse.status, 200);
+      const storedDisplay = await storedDisplayResponse.json();
+      assert.equal(storedDisplay.usdToGhsRate, 12);
+      assert.equal(storedDisplay.usdToGhsRateSource, 'suggested_stored');
+      assert.equal(storedDisplay.usdToGhsRateApproved, false);
+    } finally {
+      globalThis.fetch = originalFetch;
+      clearSuggestionCache();
+    }
+
     // 3. Non-super-admin staff cannot approve.
     const staffApproval = await send('PUT', '/api/admin/fx-rates', { rates: { USD: '50' } }, {
       ...sessionHeaders(staffToken, 'admin'),
@@ -1334,6 +1365,46 @@ test('FX approval stays behind the dedicated endpoint and suggestions never appr
       'GET must not rewrite stored suggestions'
     );
 
+    // With no USD suggestion, a stale legacy setting is display-only.
+    await pool.query("DELETE FROM fx_rates WHERE currency = 'USD'");
+    await pool.query(
+      "UPDATE settings SET updated_at = CURRENT_TIMESTAMP - INTERVAL '2 days' WHERE setting_key = 'usd_to_ghs_rate'"
+    );
+    const originalFetchForFallback = globalThis.fetch;
+    try {
+      clearSuggestionCache();
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input?.url;
+        if (url === SUGGESTION_SERVICE_URL) throw new Error('Simulated provider outage');
+        return realFetch(input, init);
+      };
+
+      const staleDisplayResponse = await send('GET', '/api/exchange-rate', undefined, {});
+      assert.equal(staleDisplayResponse.status, 200);
+      const staleDisplay = await staleDisplayResponse.json();
+      assert.equal(staleDisplay.usdToGhsRate, 10);
+      assert.equal(staleDisplay.usdToGhsRateSource, 'stale_legacy_display_fallback');
+      assert.equal(staleDisplay.usdToGhsRateApproved, false);
+
+      // With neither a USD suggestion nor a legacy display value, report unavailable.
+      await pool.query("DELETE FROM settings WHERE setting_key = 'usd_to_ghs_rate'");
+      const unavailableResponse = await send('GET', '/api/exchange-rate', undefined, {});
+      assert.equal(unavailableResponse.status, 200);
+      const unavailable = await unavailableResponse.json();
+      assert.equal(unavailable.usdToGhsRate, null);
+      assert.equal(unavailable.usdToGhsRateSource, 'unavailable');
+      assert.equal(unavailable.usdToGhsRateApproved, false);
+    } finally {
+      globalThis.fetch = originalFetchForFallback;
+      clearSuggestionCache();
+      await pool.query(
+        `INSERT INTO settings (setting_key, setting_value)
+         VALUES ('usd_to_ghs_rate', '10')
+         ON CONFLICT (setting_key) DO UPDATE
+         SET setting_value = EXCLUDED.setting_value, updated_at = CURRENT_TIMESTAMP`
+      );
+    }
+
     // 6. Only the dedicated endpoint approves, and it mirrors legacy display settings.
     const approval = await send('PUT', '/api/admin/fx-rates', {
       rates: { USD: '12.5', NGN: '0.008', GBP: '15', EUR: '13.33333333' }
@@ -1348,6 +1419,15 @@ test('FX approval stays behind the dedicated endpoint and suggestions never appr
     assert.equal(await settingValue('usd_to_gbp_rate'), '0.833333');
     assert.equal(await settingValue('usd_to_eur_rate'), '0.937500');
     assert.equal(await settingValue('multi_currency_charge_enabled'), '0');
+
+    // An approved rate is the only source marked as approved by the public endpoint.
+    clearSuggestionCache();
+    const approvedDisplayResponse = await send('GET', '/api/exchange-rate', undefined, {});
+    assert.equal(approvedDisplayResponse.status, 200);
+    const approvedDisplay = await approvedDisplayResponse.json();
+    assert.equal(approvedDisplay.usdToGhsRate, 12.5);
+    assert.equal(approvedDisplay.usdToGhsRateSource, 'approved');
+    assert.equal(approvedDisplay.usdToGhsRateApproved, true);
 
     // 7. A markup-only save never re-approves or moves the approval timestamp.
     const approvedAtBefore = new Date(approvedUsd.approved_at).toISOString();
