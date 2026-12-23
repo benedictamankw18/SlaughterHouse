@@ -15,7 +15,7 @@ const { ensureCertificateForLicense, certificateToken } = require('../services/l
 const { checkReadiness } = require('../services/health');
 const { getDownloadItems } = require('../services/downloads');
 const { getUsdGhsRate } = require('../services/pricing');
-const { fetchSuggestedRates } = require('../services/fx');
+const { fetchSuggestedRates, getStoredSuggestedRates, persistSuggestedRates } = require('../services/fx');
 
 const router = express.Router();
 const queryRows = (query, parameters = []) => new Promise((resolve, reject) => database.all(query, parameters, (error, rows) => error ? reject(error) : resolve(rows || [])));
@@ -59,10 +59,12 @@ router.get('/exchange-rate', async (request, response) => {
   response.setHeader('Cache-Control', 'no-store');
   try {
     let exchangeRate = null;
+    let usdToGhsRateSource = 'approved';
     try {
       exchangeRate = await getUsdGhsRate(database);
     } catch {
-      // GHS rate missing or invalid — return what we have; frontend handles null gracefully.
+      // Approved GHS rate missing/stale — fall back to a display-only suggestion below.
+      // Do NOT write settings or approve fx_rates here; charging still requires manual approval.
     }
     const ngnRate = await new Promise((resolve, reject) => {
       database.get(
@@ -85,25 +87,88 @@ router.get('/exchange-rate', async (request, response) => {
         (error, row) => error ? reject(error) : resolve(row?.setting_value ? Number(row.setting_value) : null)
       );
     });
+
+    // Suggested foreign currency rates (GHS per unit of currency) for catalog
+    // display conversion. Also used as a display-only USD bridge when the
+    // manually approved USD rate is stale/missing.
+    let suggestions = null;
+    try {
+      suggestions = await fetchSuggestedRates();
+    } catch {
+      // Suggested rates unavailable — try stored suggestion below.
+    }
+    let storedSuggestions = null;
+    if (!suggestions?.rates) {
+      try {
+        storedSuggestions = await getStoredSuggestedRates(database);
+      } catch {
+        // No stored suggestion available.
+      }
+    }
+
+    if (!exchangeRate?.rate) {
+      const suggestedUsd = Number(suggestions?.rates?.USD);
+      if (Number.isFinite(suggestedUsd) && suggestedUsd > 0) {
+        exchangeRate = { rate: suggestedUsd, updatedAt: suggestions.fetchedAt || null };
+        usdToGhsRateSource = 'suggested';
+      } else {
+        const storedUsd = Number(storedSuggestions?.rates?.USD);
+        if (Number.isFinite(storedUsd) && storedUsd > 0) {
+          exchangeRate = { rate: storedUsd, updatedAt: storedSuggestions.updatedAt || null };
+          usdToGhsRateSource = 'suggested_stored';
+        } else {
+          try {
+            const stored = await getStoredSuggestedUsdGhsRate(database);
+            if (stored?.rate) {
+              exchangeRate = { rate: stored.rate, updatedAt: stored.updatedAt || null };
+              usdToGhsRateSource = 'suggested_stored';
+            }
+          } catch {
+            // No stored suggestion available.
+          }
+        }
+      }
+      // Last-resort display fallback: use the stored approved value even if stale.
+      // This is DISPLAY ONLY; checkout still enforces fresh manual approval via getUsdGhsRate().
+      if (!exchangeRate?.rate) {
+        try {
+          const stale = await new Promise((resolve, reject) => {
+            database.get(
+              'SELECT setting_value, updated_at FROM settings WHERE setting_key = ?',
+              ['usd_to_ghs_rate'],
+              (error, row) => error ? reject(error) : resolve(row)
+            );
+          });
+          const staleRate = Number(stale?.setting_value);
+          if (Number.isFinite(staleRate) && staleRate > 0 && staleRate < 1000000) {
+            exchangeRate = { rate: staleRate, updatedAt: stale.updated_at ? new Date(stale.updated_at).toISOString() : null };
+            usdToGhsRateSource = 'stale_approved_display_fallback';
+          }
+        } catch {
+          // No display rate available.
+        }
+      }
+    }
+
     const result = {
       usdToGhsRate: exchangeRate?.rate ?? null,
       usdToNgnRate: ngnRate,
       usdToGbpRate: gbpRate,
       usdToEurRate: eurRate,
-      updatedAt: exchangeRate?.updatedAt ?? null
+      updatedAt: exchangeRate?.updatedAt ?? null,
+      usdToGhsRateSource,
+      usdToGhsRateApproved: usdToGhsRateSource === 'approved'
     };
 
-    // Suggested foreign currency rates (GHS per unit of currency) for catalog
-    // display conversion. Unavailable rates simply aren't included, so the
-    // frontend falls back to the USD price with an honest message.
-    try {
-      const suggestions = await fetchSuggestedRates();
-      if (suggestions?.rates) {
-        result.rates = suggestions.rates;
-        result.suggestionsUpdatedAt = suggestions.fetchedAt;
-      }
-    } catch {
-      // Suggested rates unavailable — foreign currency preview stays unavailable.
+    if (suggestions?.rates) {
+      result.rates = suggestions.rates;
+      result.suggestionsUpdatedAt = suggestions.fetchedAt;
+      // Persist suggestions opportunistically for a durable display fallback.
+      // This writes suggestion fields only and never touches approved rates.
+      database.transaction(transaction => persistSuggestedRates(transaction, suggestions)).catch(() => {});
+    } else if (storedSuggestions?.rates) {
+      result.rates = storedSuggestions.rates;
+      result.suggestionsUpdatedAt = storedSuggestions.updatedAt;
     }
 
     response.json(result);

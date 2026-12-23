@@ -364,6 +364,41 @@ async function persistSuggestedRates(runner, suggestion) {
   return { source, rates: Object.fromEntries(expected) };
 }
 
+/**
+ * Display-only fallback. Reads stored suggested rates without touching approval
+ * fields and without the 24h approved-rate freshness gate. Must never be used
+ * for charging/quote decisions.
+ */
+async function getStoredSuggestedRates(database) {
+  const rows = await all(
+    database,
+    'SELECT currency, suggested_ghs_per_unit, suggested_source, suggested_at FROM fx_rates WHERE currency IN (?, ?, ?, ?)',
+    [...FOREIGN_CURRENCIES]
+  );
+  const rates = {};
+  let updatedAt = null;
+  for (const row of rows || []) {
+    const currency = String(row.currency || '').toUpperCase();
+    const parsed = parseDecimalString(row.suggested_ghs_per_unit, RATE_DECIMALS);
+    if (!parsed || parsed.value <= 0 || parsed.value >= MAX_RATE) continue;
+    rates[currency] = parsed.value;
+    const suggestedAt = row?.suggested_at ? new Date(row.suggested_at).toISOString() : null;
+    if (suggestedAt && (!updatedAt || suggestedAt > updatedAt)) updatedAt = suggestedAt;
+  }
+  return Object.keys(rates).length ? { rates, updatedAt } : null;
+}
+
+async function getStoredSuggestedUsdGhsRate(database) {
+  const stored = await getStoredSuggestedRates(database);
+  const rate = stored?.rates?.USD;
+  if (!Number.isFinite(Number(rate)) || Number(rate) <= 0) return null;
+  return {
+    rate: Number(rate),
+    source: null,
+    updatedAt: stored.updatedAt || null
+  };
+}
+
 module.exports = {
   SUPPORTED_CURRENCIES,
   FOREIGN_CURRENCIES,
@@ -387,5 +422,7 @@ module.exports = {
   validateMarkupPercent,
   fetchSuggestedRates,
   persistSuggestedRates,
+  getStoredSuggestedUsdGhsRate,
+  getStoredSuggestedRates,
   clearSuggestionCache
 };
